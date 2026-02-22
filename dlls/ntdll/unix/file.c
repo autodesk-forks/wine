@@ -1813,7 +1813,7 @@ static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG 
         free( parent_path );
     }
     *attr |= get_file_attributes( st );
-
+/*
     attr_len = xattr_get( path, XATTR_REPARSE, buffer, sizeof(buffer) );
     if (attr_len >= 0 && attr_len >= sizeof(ULONG))
     {
@@ -1825,6 +1825,7 @@ static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG 
     if (attr_len != -1)
         *attr |= parse_samba_dos_attrib_data( attr_data, attr_len );
     else
+*/
     {
         if (is_hidden_file( path ))
             *attr |= FILE_ATTRIBUTE_HIDDEN;
@@ -3565,7 +3566,8 @@ static NTSTATUS resolve_reparse_point( int fd, int root_fd, OBJECT_ATTRIBUTES *a
  */
 static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name,
                                   unsigned int nt_pos, char **buffer, int unix_len, int pos,
-                                  UINT disposition, BOOL open_reparse, BOOL is_unix, unsigned int reparse_count )
+                                  UINT disposition, BOOL open_reparse, BOOL is_unix, unsigned int reparse_count,
+                                  struct stat *stat_ret)
 {
     static const WCHAR invalid_charsW[] = { INVALID_NT_CHARS, '/', 0 };
     const WCHAR *name = attr->ObjectName->Buffer + nt_pos;
@@ -3611,6 +3613,7 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
         for (p = unix_name + pos ; *p; p++) if (*p == '\\') *p = '/';
         if (!fstatat( root_fd, unix_name, &st, 0 ))
         {
+            if (stat_ret) *stat_ret = st;
             if (disposition == FILE_CREATE) return STATUS_OBJECT_NAME_COLLISION;
             return STATUS_SUCCESS;
         }
@@ -3716,7 +3719,7 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
  */
 static NTSTATUS nt_to_unix_file_name_no_root( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name,
                                               char **unix_name_ret, UINT disposition,
-                                              BOOL open_reparse, unsigned int reparse_count )
+                                              BOOL open_reparse, unsigned int reparse_count, struct stat *stat_ret )
 {
     static const WCHAR unixW[] = {'u','n','i','x'};
     static const WCHAR invalid_charsW[] = { INVALID_NT_CHARS, 0 };
@@ -3811,7 +3814,7 @@ static NTSTATUS nt_to_unix_file_name_no_root( OBJECT_ATTRIBUTES *attr, UNICODE_S
     nt_pos += prefix_len;
 
     status = lookup_unix_name( AT_FDCWD, attr, nt_name, nt_pos, &unix_name, unix_len,
-                               pos, disposition, open_reparse, is_unix, reparse_count );
+                               pos, disposition, open_reparse, is_unix, reparse_count, stat_ret );
     if (status == STATUS_SUCCESS || status == STATUS_NO_SUCH_FILE)
     {
         *unix_name_ret = unix_name;
@@ -3834,7 +3837,7 @@ static NTSTATUS nt_to_unix_file_name_no_root( OBJECT_ATTRIBUTES *attr, UNICODE_S
  * returned, but the unix name is still filled in properly.
  */
 static NTSTATUS nt_to_unix_file_name( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name,
-                                      char **name_ret, UINT disposition, BOOL open_reparse )
+                                      char **name_ret, UINT disposition, BOOL open_reparse, struct stat *stat_ret )
 {
     enum server_fd_type type;
     int root_fd, needs_close;
@@ -3844,7 +3847,7 @@ static NTSTATUS nt_to_unix_file_name( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *n
     NTSTATUS status;
 
     if (!attr->RootDirectory)  /* without root dir fall back to normal lookup */
-        return nt_to_unix_file_name_no_root( attr, nt_name, name_ret, disposition, open_reparse, 0 );
+        return nt_to_unix_file_name_no_root( attr, nt_name, name_ret, disposition, open_reparse, 0, stat_ret );
 
     name     = attr->ObjectName->Buffer;
     name_len = attr->ObjectName->Length / sizeof(WCHAR);
@@ -3865,7 +3868,7 @@ static NTSTATUS nt_to_unix_file_name( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *n
         else
         {
             status = lookup_unix_name( root_fd, attr, nt_name, 0, &unix_name, unix_len,
-                                       1, disposition, open_reparse, FALSE, 0 );
+                                       1, disposition, open_reparse, FALSE, 0, stat_ret );
             if (needs_close) close( root_fd );
         }
     }
@@ -3997,7 +4000,7 @@ static NTSTATUS resolve_absolute_reparse_point( const WCHAR *target, unsigned in
     attr->RootDirectory = 0;
     attr->ObjectName = nt_name;
 
-    status = nt_to_unix_file_name_no_root( attr, nt_name, &new_unix_name, disposition, open_reparse, reparse_count );
+    status = nt_to_unix_file_name_no_root( attr, nt_name, &new_unix_name, disposition, open_reparse, reparse_count, NULL );
     if (!status || status == STATUS_NO_SUCH_FILE)
     {
         free( *unix_name );
@@ -4171,7 +4174,7 @@ static NTSTATUS resolve_reparse_point( int fd, int root_fd, OBJECT_ATTRIBUTES *a
             attr->ObjectName = nt_name;
 
             status = lookup_unix_name( root_fd, attr, nt_name, nt_pos, unix_name, unix_len, pos,
-                                       disposition, open_reparse, is_unix, reparse_count );
+                                       disposition, open_reparse, is_unix, reparse_count, NULL );
         }
         else
         {
@@ -4342,20 +4345,9 @@ static void remove_trailing_backslash( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *
     nt_name->Buffer[len - 1] = 0;
 }
 
-/***********************************************************************
- *           get_nt_and_unix_names
- *
- * Get the true NT name (potentially after wow64 redirection) and the
- * Unix name to open a file.
- *
- * If disposition is not FILE_OPEN or FILE_OVERWRITE, the last path
- * element doesn't have to exist; in that case STATUS_NO_SUCH_FILE is
- * returned, but the names are still filled in properly.
- *
- * nt_name.Buffer and unix_name must be freed by caller in all cases.
- */
-NTSTATUS get_nt_and_unix_names( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name,
-                                char **unix_name_ret, UINT disposition, BOOL open_reparse )
+static NTSTATUS get_nt_and_unix_names_with_stat( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name,
+                                char **unix_name_ret, UINT disposition, BOOL open_reparse,
+                                struct stat *stat_ret)
 {
     ULONG lenA, lenW = attr->ObjectName->Length / sizeof(WCHAR);
     UNICODE_STRING *orig = attr->ObjectName;
@@ -4363,6 +4355,7 @@ NTSTATUS get_nt_and_unix_names( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name
 
     nt_name->Buffer = NULL;
     *unix_name_ret = NULL;
+    if (stat_ret) memset(stat_ret, 0, sizeof(struct stat));
 
     if (!attr->RootDirectory && lenW > ARRAY_SIZE(unix_prefixW) &&
         !wcsncmp( attr->ObjectName->Buffer, unix_prefixW, ARRAY_SIZE(unix_prefixW) ))
@@ -4389,7 +4382,7 @@ NTSTATUS get_nt_and_unix_names( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name
 #ifndef _WIN64
         get_redirect( attr, nt_name );
 #endif
-        status = nt_to_unix_file_name( attr, nt_name, unix_name_ret, disposition, open_reparse );
+        status = nt_to_unix_file_name( attr, nt_name, unix_name_ret, disposition, open_reparse, stat_ret );
     }
 
     if (!status || status == STATUS_NO_SUCH_FILE)
@@ -4402,6 +4395,24 @@ NTSTATUS get_nt_and_unix_names( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name
     return status;
 }
 
+/***********************************************************************
+ *           get_nt_and_unix_names
+ *
+ * Get the true NT name (potentially after wow64 redirection) and the
+ * Unix name to open a file.
+ *
+ * If disposition is not FILE_OPEN or FILE_OVERWRITE, the last path
+ * element doesn't have to exist; in that case STATUS_NO_SUCH_FILE is
+ * returned, but the names are still filled in properly.
+ *
+ * nt_name.Buffer and unix_name must be freed by caller in all cases.
+ */
+
+NTSTATUS get_nt_and_unix_names(OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name,
+                                      char **unix_name_ret, UINT disposition, BOOL open_reparse)
+{
+    return get_nt_and_unix_names_with_stat(attr, nt_name, unix_name_ret, disposition, open_reparse, NULL);
+}
 
 /***********************************************************************
  *           get_full_path
@@ -4859,18 +4870,29 @@ NTSTATUS WINAPI NtQueryFullAttributesFile( const OBJECT_ATTRIBUTES *attr,
     unsigned int status;
     UNICODE_STRING nt_name;
     OBJECT_ATTRIBUTES new_attr = *attr;
+    struct stat st;
+    ULONG attributes;
+    BOOL stat_valid = FALSE;
 
-    if (!(status = get_nt_and_unix_names( &new_attr, &nt_name, &unix_name, FILE_OPEN, TRUE )))
+    if (!(status = get_nt_and_unix_names_with_stat( &new_attr, &nt_name, &unix_name, FILE_OPEN, TRUE, &st)))
     {
-        ULONG attributes;
-        struct stat st;
-
-        if (get_file_info( unix_name, &st, &attributes, NULL ) == -1)
-            status = errno_to_status( errno );
-        else if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))
-            status = STATUS_INVALID_INFO_CLASS;
+        BOOL stat_valid = (st.st_mode != 0);
+        if (stat_valid)
+        {
+            attributes = get_file_attributes( &st );
+        }
         else
-            fill_file_info( &st, attributes, info, FileNetworkOpenInformation );
+        {
+            if (get_file_info( unix_name, &st, &attributes, NULL ) == -1)
+                status = errno_to_status( errno );
+        }
+        if (!status)
+        {
+            if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))
+                status = STATUS_INVALID_INFO_CLASS;
+            else
+                fill_file_info( &st, attributes, info, FileNetworkOpenInformation );
+        }
     }
     else WARN( "%s not found (%x)\n", debugstr_us(attr->ObjectName), status );
     free( unix_name );
@@ -4889,17 +4911,28 @@ NTSTATUS WINAPI NtQueryAttributesFile( const OBJECT_ATTRIBUTES *attr, FILE_BASIC
     UNICODE_STRING nt_name;
     OBJECT_ATTRIBUTES new_attr = *attr;
 
-    if (!(status = get_nt_and_unix_names( &new_attr, &nt_name, &unix_name, FILE_OPEN, TRUE )))
+    struct stat st;
+    ULONG attributes;
+    BOOL stat_valid = FALSE;
+    if (!(status = get_nt_and_unix_names_with_stat( &new_attr, &nt_name, &unix_name, FILE_OPEN, TRUE, &st )))
     {
-        ULONG attributes;
-        struct stat st;
-
-        if (get_file_info( unix_name, &st, &attributes, NULL ) == -1)
-            status = errno_to_status( errno );
-        else if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))
-            status = STATUS_INVALID_INFO_CLASS;
+        BOOL stat_valid = (st.st_mode != 0);
+        if (stat_valid)
+        {
+            attributes = get_file_attributes( &st );
+        }
         else
-            status = fill_file_info( &st, attributes, info, FileBasicInformation );
+        {
+            if (get_file_info( unix_name, &st, &attributes, NULL ) == -1)
+                status = errno_to_status( errno );
+        }
+        if (!status)
+        {
+            if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))
+                status = STATUS_INVALID_INFO_CLASS;
+            else
+                status = fill_file_info( &st, attributes, info, FileBasicInformation );
+        }
     }
     else WARN( "%s not found (%x)\n", debugstr_us(attr->ObjectName), status );
     free( unix_name );
